@@ -3,7 +3,7 @@ name = "xmip-core-transport-opc-ua"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-repository = "https://github.com/IlleNilsson/xmip-core-transport-opc-ua"
+repository = "https://github.com/xmip-io/xmip-core-transport-opc-ua"
 description = "OPC UA transport: one node's value is one Stream — the binary encoding over TCP, a secure channel with security policy None, an anonymous session, a Read and a Write of a ByteString, against a server or the in-process one this crate carries. A xmip-core-transport technology."
 publish.workspace = true
 
