@@ -198,10 +198,9 @@ fn read_raw(reader: &mut impl Read, max: usize) -> Result<Option<Raw>> {
     if size < 8 || size - 8 > max {
         return Err(protocol_error(format!("a message of {size} bytes")));
     }
-    let mut body = vec![0u8; size - 8];
-    reader
-        .read_exact(&mut body)
-        .map_err(|e| classify("reading a message body", &e))?;
+    // Held as it arrives, never to the size the header claimed before the
+    // bytes came (`net::read::exact`).
+    let body = net::read::exact(reader, size - 8, "a message body")?;
     Ok(Some(([head[0], head[1], head[2]], head[3], body)))
 }
 
@@ -435,5 +434,42 @@ mod tests {
         assert!(read_secure(&mut &wire[..], 1 << 20).is_err(), "not secure");
         assert_eq!(read_raw(&mut &wire[..0], 64).expect("closed"), None);
         assert!(expect_raw(&mut &wire[..0], 64).is_err(), "closed");
+    }
+
+    /// A connection that says what it holds, and the most it was asked
+    /// for at once.
+    struct Asked<'a> {
+        held: &'a [u8],
+        most: usize,
+    }
+
+    impl Read for Asked<'_> {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            self.most = self.most.max(buffer.len());
+            self.held.read(buffer)
+        }
+    }
+
+    #[test]
+    fn a_message_claiming_the_ceiling_holds_only_what_arrived() {
+        // Eight bytes claiming 64 MiB, then three: the body was allocated
+        // whole, zeroed, before a byte of it came.
+        let claimed = u32::try_from(net::MAX_BODY + 8).expect("fits");
+        let mut wire = Vec::new();
+        wire.extend_from_slice(b"MSGF");
+        wire.u32_le(claimed);
+        wire.extend_from_slice(b"abc");
+        let mut connection = Asked {
+            held: &wire,
+            most: 0,
+        };
+        let cut = read_raw(&mut connection, net::MAX_BODY).expect_err("cut short");
+        assert!(cut.message.contains("reading a message body"), "{cut}");
+        assert!(connection.most <= net::read::CHUNK, "{}", connection.most);
+
+        let mut whole = Vec::new();
+        write_raw(&mut whole, MESSAGE, b'F', b"body").expect("written");
+        let read = read_raw(&mut &whole[..], net::MAX_BODY).expect("read");
+        assert_eq!(read, Some((MESSAGE, b'F', b"body".to_vec())));
     }
 }

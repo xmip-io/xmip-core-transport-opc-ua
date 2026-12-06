@@ -53,10 +53,11 @@ pub trait UaBinary<'a> {
     /// Where the buffer ends first.
     fn skip_localized_text(&mut self) -> Result<()>;
 
-    /// Past a diagnostic info, however deep it nests.
+    /// Past a diagnostic info and the inner ones it nests, to the depth
+    /// Xmip reads (`codec::depth`).
     ///
     /// # Errors
-    /// Where the buffer ends first.
+    /// Where the buffer ends first, or the infos nest past that depth.
     fn skip_diagnostic_info(&mut self) -> Result<()>;
 }
 
@@ -132,22 +133,29 @@ impl<'a> UaBinary<'a> for Cursor<'a> {
     }
 
     fn skip_diagnostic_info(&mut self) -> Result<()> {
-        let mask = self.byte()?;
-        for bit in [0x01, 0x02, 0x04, 0x08] {
-            if mask & bit != 0 {
-                self.i32_le()?;
+        // Each info may carry an inner one (bit 0x40): walked as a loop,
+        // its levels counted, so a peer's chain of them is refused past the
+        // estate's depth rather than recursed into until the stack ends.
+        let mut depth = 0;
+        loop {
+            codec::depth::within(depth, "a diagnostic info")?;
+            let mask = self.byte()?;
+            for bit in [0x01, 0x02, 0x04, 0x08] {
+                if mask & bit != 0 {
+                    self.i32_le()?;
+                }
             }
+            if mask & 0x10 != 0 {
+                self.string()?;
+            }
+            if mask & 0x20 != 0 {
+                self.u32_le()?;
+            }
+            if mask & 0x40 == 0 {
+                return Ok(());
+            }
+            depth += 1;
         }
-        if mask & 0x10 != 0 {
-            self.string()?;
-        }
-        if mask & 0x20 != 0 {
-            self.u32_le()?;
-        }
-        if mask & 0x40 != 0 {
-            self.skip_diagnostic_info()?;
-        }
-        Ok(())
     }
 }
 
@@ -343,6 +351,41 @@ mod tests {
             .expect_err("cut short");
         assert!(!error.retryable);
         assert!(error.message.contains("runs past"), "{error}");
+    }
+
+    /// `infos` diagnostic infos, each but the last carrying the next as its
+    /// inner one, a symbolic id in each.
+    fn chained(infos: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        for left in (0..infos).rev() {
+            out.byte(if left == 0 { 0x01 } else { 0x41 }).i32_le(7);
+        }
+        out
+    }
+
+    #[test]
+    fn a_chain_of_inner_diagnostic_infos_is_read_to_the_estates_depth_and_refused_past_it() {
+        let deepest = codec::depth::MAX_DEPTH;
+        let honest = chained(deepest + 1);
+        let mut reader = Cursor::new(&honest);
+        reader
+            .skip_diagnostic_info()
+            .expect("as deep as Xmip reads");
+        assert_eq!(reader.remaining(), b"", "every level read");
+
+        // A peer's answer of some 40 KB nesting one info in the next: it
+        // was recursed into a level a byte, and the node's stack ran out.
+        for infos in [deepest + 2, 8_000] {
+            let hostile = chained(infos);
+            let refused = Cursor::new(&hostile)
+                .skip_diagnostic_info()
+                .expect_err("too deep");
+            assert!(!refused.retryable);
+            assert_eq!(
+                refused.message,
+                "a diagnostic info nests past the 64 levels Xmip reads"
+            );
+        }
     }
 
     #[test]
