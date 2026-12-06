@@ -1,12 +1,12 @@
 # xmip-core-transport-opc-ua
 
-OPC UA transport: one node's value is one Stream — the binary encoding over TCP, a secure channel with security policy None, an anonymous session, a Read and a Write of a ByteString, against a server or the in-process one this crate carries. A technology of [xmip-core-transport](https://github.com/xmip-io/xmip-core-transport).
+OPC Unified Architecture (OPC UA) transport: one node's value is one Stream, in the binary encoding over TCP (OPC 10000-6). A Location opens a secure channel under security policy None and an anonymous session; a Receive Location reads its node's value, and a Send Location writes one, as a byte string. A technology of [xmip-core-transport](https://github.com/xmip-io/xmip-core-transport).
 
-A Send Location writes on a session activated once per endpoint and kept (`transport::Pool`), let go before its channel token nears the end of its lifetime. Until 2026-09-27 every write opened a channel and a session and closed both.
+## Sessions and the target
 
-A Receive Location reads its node on the same kept session. Until 2026-09-28 every receive opened a channel and a session and closed both.
+A Location keeps one session per endpoint (`transport::Pool`), opened on its first receive or send, and lets it go before its channel token nears the end of its lifetime, since a channel is not renewed here. A value longer than the far end's receive buffer crosses in chunks. `Session` is one client's worth of server over a namespace in memory: what a test and the loopback stand at the far end.
 
-A send target is read by `net::Target` in [xmip-core-library-net](https://github.com/xmip-io/xmip-core-library-net), the one reading of a URI every technology calls. Until 2026-09-28 this technology stripped its scheme by hand.
+A Location's address is the endpoint, `opc.tcp://host:4840/path`, kept whole (`Configured::own_terms`). A Send Location writes the node its address or target names in the fragment, `opc.tcp://host:4840/path#ns=2;s=Orders`, read by `net::Target` in [xmip-core-library-net](https://github.com/xmip-io/xmip-core-library-net), or a node id alone, `ns=2;s=Orders` or `i=2253`, on its own endpoint. The origin URI carries the endpoint, the node and the value's source timestamp, so a flow can tell a value read again from a new one.
 
 ## Acknowledgement
 
@@ -15,9 +15,20 @@ server. Its verdict therefore has nothing to tell the server, whichever it is:
 a receive cycle that did not complete loses nothing, and the next read finds
 the value again. The value arrives whole.
 
+## Security
+
+- **The wire.** In the clear on receive and on send: security policy None, nothing signed or encrypted. A server that requires another policy refuses the channel, and the refusal says so.
+- **What it presents.** Nothing: an anonymous identity token at `ActivateSession`. A Location naming a secret is refused as its node starts. The far end `Session` takes the anonymous token alone.
+- **Not spoken yet.** The Sign and SignAndEncrypt security modes, and a user's identity token: a user name and password, or a certificate (open problem 278).
+
 ## The declaration
 
-What a Location of this technology is configured with is two `const`s in its `declaration` module, `src/declaration.rs`, beside the code, which `Configured` reads (ADR-0064, amendment 2026-11-26): `declaration::SETTINGS`, `node` and `timeout`, and `SCHEMES`, `opc.tcp`. Built with its `declaration` feature alone (`--no-default-features --features declaration`), the crate is those and nothing more: its code and every crate the code is built on are behind the default feature. So the library the surfaces load carries it without the code, through the gathering crate xmip-core-declaration (open problem 48), and the language server and the desktop suggest and check an OPC UA Location's settings though no node in their process loaded the technology. `test/Declaration.Test.ps1` in the estate holds that the declaration builds nothing the transport capability does not.
+`src/declaration.rs` declares the settings and the scheme `opc.tcp`, which `Configured` reads; the crate builds with its `declaration` feature alone, as the capability's guide says: [The declaration](https://github.com/xmip-io/xmip-core-transport/blob/main/doc/adding-a-transport.md#the-declaration).
+
+| setting | side | default | what it sets |
+| --- | --- | --- | --- |
+| `node` | receive | required | the node whose value is read, `ns=2;s=Orders` or `i=2253` |
+| `timeout` | both | optional | how long a server stopping mid-answer is waited on |
 
 ## Verification
 
