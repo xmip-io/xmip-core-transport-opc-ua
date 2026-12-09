@@ -304,11 +304,10 @@ mod tests {
 
     #[test]
     fn opc_ua_declares_its_settings_and_reads_through_them() {
-        use xcore::settings::{Applies, Given};
-        assert_eq!(OpcUaTransport::SETTINGS.problems(), Vec::<String>::new());
+        use xcore::settings::{Applies, given};
+        OpcUaTransport::SETTINGS.assert_sound();
         let endpoint = "opc.tcp://plant:4840/line";
-        let text = |name: &str, value: &str| (name.to_string(), Given::Text(value.to_string()));
-        let given = [text("node", "ns=2;s=Orders"), text("timeout", "2s")];
+        let given = [given("node", "ns=2;s=Orders"), given("timeout", "2s")];
         let built = OpcUaTransport::open(endpoint, Applies::Receive, &given).expect("built");
         assert_eq!(built.endpoint, endpoint);
         assert_eq!(built.node.to_string(), "ns=2;s=Orders");
