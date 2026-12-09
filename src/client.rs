@@ -19,7 +19,7 @@ use crate::channel::{self, Acknowledge, Hello, Limits, Secure};
 use crate::endpoint::{self, ActivateSession, CreateSession, SessionCreated};
 use crate::node::NodeId;
 use crate::service::{self, ChannelOpened, GOOD, OpenChannel, RequestHeader, ResponseHeader};
-use crate::wire::DataValue;
+use crate::wire::{self, DataValue};
 
 /// How long a channel token and a session are asked for, in milliseconds.
 const LIFETIME: u32 = 3_600_000;
@@ -41,9 +41,9 @@ pub struct Client {
     token_id: u32,
     sequence: u32,
     request_id: u32,
-    handle: u32,
-    /// The session's authentication token; null until there is one.
-    token: NodeId,
+    /// What every request opens with, kept: the session's authentication
+    /// token, null until there is one, and the last request's handle.
+    header: RequestHeader,
 }
 
 impl Client {
@@ -65,14 +65,13 @@ impl Client {
             token_id: 0,
             sequence: 1,
             request_id: 0,
-            handle: 0,
-            token: NodeId::numeric(0, 0),
+            header: RequestHeader::new(NodeId::numeric(0, 0), 0, TIMEOUT_HINT),
         };
         client.hello(endpoint_url)?;
         client.open_channel()?;
         let mut created = client.create_session(endpoint_url)?;
         // The token taken, the policy read where it is.
-        client.token = std::mem::replace(&mut created.token, NodeId::numeric(0, 0));
+        client.header.token = std::mem::replace(&mut created.token, NodeId::numeric(0, 0));
         client.activate_session(created.anonymous_policy()?)?;
         Ok(client)
     }
@@ -99,8 +98,10 @@ impl Client {
     }
 
     fn open_channel(&mut self) -> Result<()> {
+        // The three requests that open a session own their header, as the
+        // server reads them: once a connection.
         let request = OpenChannel {
-            header: self.header(),
+            header: self.header().clone(),
             requested_lifetime: LIFETIME,
         };
         let body = self.exchange(channel::OPEN, request.to_bytes())?;
@@ -114,7 +115,7 @@ impl Client {
 
     fn create_session(&mut self, endpoint_url: &str) -> Result<SessionCreated> {
         let request = CreateSession {
-            header: self.header(),
+            header: self.header().clone(),
             endpoint_url: endpoint_url.to_string(),
             session_name: "xmip".to_string(),
         };
@@ -127,7 +128,7 @@ impl Client {
 
     fn activate_session(&mut self, policy_id: &str) -> Result<()> {
         let request = ActivateSession {
-            header: self.header(),
+            header: self.header().clone(),
             policy_id: policy_id.to_string(),
         };
         let body = self.exchange(channel::MESSAGE, request.to_bytes())?;
@@ -143,8 +144,8 @@ impl Client {
     /// # Errors
     /// Where the server refused the read, or the value is not bytes.
     pub fn read(&mut self, node: &NodeId) -> Result<DataValue> {
-        let header = self.header();
-        let body = self.exchange(channel::MESSAGE, attribute::read_request(&header, node))?;
+        let request = attribute::read_request(self.header(), node);
+        let body = self.exchange(channel::MESSAGE, request)?;
         let mut reader = Self::expect(&body, attribute::READ_RESPONSE)?;
         let result = ReadResult::take(&mut reader)?;
         good(&result.header, "reading")?;
@@ -162,11 +163,8 @@ impl Client {
             BYTE_STRING_MOST,
             "one OPC UA byte string counts",
         )?;
-        let header = self.header();
-        let body = self.exchange(
-            channel::MESSAGE,
-            attribute::write_bytes(&header, node, bytes),
-        )?;
+        let request = attribute::write_bytes(self.header(), node, bytes);
+        let body = self.exchange(channel::MESSAGE, request)?;
         let mut reader = Self::expect(&body, attribute::WRITE_RESPONSE)?;
         let result = WriteResult::take(&mut reader)?;
         good(&result.header, "writing")?;
@@ -184,17 +182,20 @@ impl Client {
     /// # Errors
     /// Where the server refused the close or the connection broke.
     pub fn close(mut self) -> Result<()> {
-        let header = self.header();
-        let body = self.exchange(channel::MESSAGE, endpoint::close_session(&header))?;
+        let request = endpoint::close_session(self.header());
+        let body = self.exchange(channel::MESSAGE, request)?;
         let mut reader = Self::expect(&body, endpoint::CLOSE_SESSION_RESPONSE)?;
         good(&ResponseHeader::take(&mut reader)?, "closing the session")?;
-        let header = self.header();
-        self.send(channel::CLOSE, service::close_channel(&header))
+        let request = service::close_channel(self.header());
+        self.send(channel::CLOSE, request)
     }
 
-    fn header(&mut self) -> RequestHeader {
-        self.handle = self.handle.wrapping_add(1);
-        RequestHeader::new(self.token.clone(), self.handle, TIMEOUT_HINT)
+    /// The kept header, for the next request: its handle the next, its
+    /// timestamp now, its token lent rather than copied.
+    fn header(&mut self) -> &RequestHeader {
+        self.header.handle = self.header.handle.wrapping_add(1);
+        self.header.timestamp = wire::now();
+        &self.header
     }
 
     fn send(&mut self, kind: [u8; 3], body: Vec<u8>) -> Result<()> {
@@ -252,7 +253,7 @@ impl fmt::Debug for Client {
             .field("token_id", &self.token_id)
             .field("sequence", &self.sequence)
             .field("request_id", &self.request_id)
-            .field("handle", &self.handle)
+            .field("header", &self.header)
             .finish_non_exhaustive()
     }
 }

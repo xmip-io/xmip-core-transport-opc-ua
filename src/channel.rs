@@ -267,8 +267,16 @@ pub fn write_secure(writer: &mut impl Write, message: &Secure, chunk: usize) -> 
     let mut sequence = message.sequence;
     let chunk = chunk.max(1);
     let count = message.body.len().div_ceil(chunk).max(1);
-    // The headers before each chunk's body, written again for every chunk.
-    let mut headers = Vec::new();
+    // The headers before each chunk's body, written again for every chunk:
+    // the channel id, the sequence number and the request id, four bytes
+    // each, and the security header, the policy with two null byte strings
+    // on an open, else the token id.
+    let security = if message.kind == OPEN {
+        NONE_POLICY.len().saturating_add(12)
+    } else {
+        4
+    };
+    let mut headers = Vec::with_capacity(security.saturating_add(12));
     for (index, body) in message
         .body
         .chunks(chunk)
