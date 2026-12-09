@@ -21,7 +21,7 @@ use transport::Taken;
 use transport::error::{Result, protocol_error};
 use transport::socket;
 
-use crate::attribute::{self, Read, ReadResult, Write, WriteResult};
+use crate::attribute::{self, Read, Write, WriteResult};
 use crate::channel::{self, Acknowledge, Fault, Hello, Limits, NONE_POLICY, Secure};
 use crate::endpoint::{self, ActivateSession, CreateSession, Endpoint, SessionCreated};
 use crate::node::NodeId;
@@ -290,21 +290,22 @@ impl Session {
         )))
     }
 
-    fn read(&mut self, reader: &mut Cursor<'_>) -> Served {
+    fn read(&self, reader: &mut Cursor<'_>) -> Served {
         let read = Read::take(reader)?;
         if let Err(code) = self.check(&read.header) {
             return Ok(Err(code));
         }
-        let value = self.values.get(&read.node).cloned().unwrap_or(DataValue {
+        let header = ResponseHeader::new(read.header.handle, service::GOOD);
+        let unknown = DataValue {
             bytes: None,
             status: service::BAD_NODE_ID_UNKNOWN,
             source_timestamp: None,
-        });
-        let result = ReadResult {
-            header: ResponseHeader::new(read.header.handle, service::GOOD),
-            value,
         };
-        Ok(Ok((result.to_bytes(), Event::Read(read.node))))
+        let value = self.values.get(&read.node).unwrap_or(&unknown);
+        Ok(Ok((
+            attribute::read_response(&header, value),
+            Event::Read(read.node),
+        )))
     }
 
     fn write(&mut self, reader: &mut Cursor<'_>) -> Served {

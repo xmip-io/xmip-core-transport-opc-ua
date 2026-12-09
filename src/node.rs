@@ -35,6 +35,11 @@ impl NodeId {
     ///
     /// # Errors
     /// Where the text is not one of those.
+    #[expect(
+        clippy::map_err_ignore,
+        reason = "a ParseIntError says only that the digits are no number that fits; this error \
+                  names the whole node id"
+    )]
     pub fn parse(text: &str) -> Result<Self> {
         let wrong = || protocol_error(format!("{text:?} is not ns=<n>;s=<name> or ns=<n>;i=<n>"));
         let (namespace, rest) = match text.strip_prefix("ns=") {
@@ -89,6 +94,8 @@ impl fmt::Display for NodeId {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use super::*;
     use crate::wire::UaBinary;
     use codec::cursor::Cursor;
@@ -108,15 +115,15 @@ mod tests {
             assert_eq!(Cursor::new(&out).node_id().expect("read"), node);
             assert_eq!(node.to_string(), text);
         }
-        assert!(NodeId::parse("ns=x;i=1").is_err());
-        assert!(NodeId::parse("Orders").is_err());
-        assert!(NodeId::parse("ns=1").is_err());
+        assert_matches!(NodeId::parse("ns=x;i=1"), Err(_));
+        assert_matches!(NodeId::parse("Orders"), Err(_));
+        assert_matches!(NodeId::parse("ns=1"), Err(_));
         let mut guid = vec![0x04, 0, 0];
         guid.extend_from_slice(&[9; 16]);
         assert_eq!(
             Cursor::new(&guid).node_id().expect("guid"),
             NodeId::numeric(0, 0)
         );
-        assert!(Cursor::new(&[0x09]).node_id().is_err());
+        assert_matches!(Cursor::new(&[0x09]).node_id(), Err(_));
     }
 }

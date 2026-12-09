@@ -33,6 +33,10 @@ fn node() -> NodeId {
 }
 
 /// The far end and the near end that opens a session on it.
+#[expect(
+    clippy::expect_used,
+    reason = "a test's setting up: a bind that fails is the test's failure"
+)]
 fn ends() -> (OpcUaTransport, std::net::TcpListener, OpcUaTransport) {
     let far_end =
         OpcUaTransport::new("opc.tcp://127.0.0.1:0/plant", node()).timing_out_after(secs(5));

@@ -14,8 +14,7 @@ use transport::error::{Result, protocol_error};
 use transport::pool::{Pooled, alive};
 use transport::socket;
 
-use crate::attribute;
-use crate::attribute::{Read, ReadResult, Write, WriteResult};
+use crate::attribute::{self, ReadResult, WriteResult};
 use crate::channel::{self, Acknowledge, Hello, Limits, Secure};
 use crate::endpoint::{self, ActivateSession, CreateSession, SessionCreated};
 use crate::node::NodeId;
@@ -71,10 +70,10 @@ impl Client {
         };
         client.hello(endpoint_url)?;
         client.open_channel()?;
-        let created = client.create_session(endpoint_url)?;
-        let policy = created.anonymous_policy()?.to_string();
-        client.token = created.token;
-        client.activate_session(&policy)?;
+        let mut created = client.create_session(endpoint_url)?;
+        // The token taken, the policy read where it is.
+        client.token = std::mem::replace(&mut created.token, NodeId::numeric(0, 0));
+        client.activate_session(created.anonymous_policy()?)?;
         Ok(client)
     }
 
@@ -144,11 +143,8 @@ impl Client {
     /// # Errors
     /// Where the server refused the read, or the value is not bytes.
     pub fn read(&mut self, node: &NodeId) -> Result<DataValue> {
-        let request = Read {
-            header: self.header(),
-            node: node.clone(),
-        };
-        let body = self.exchange(channel::MESSAGE, request.to_bytes())?;
+        let header = self.header();
+        let body = self.exchange(channel::MESSAGE, attribute::read_request(&header, node))?;
         let mut reader = Self::expect(&body, attribute::READ_RESPONSE)?;
         let result = ReadResult::take(&mut reader)?;
         good(&result.header, "reading")?;
@@ -166,12 +162,11 @@ impl Client {
             BYTE_STRING_MOST,
             "one OPC UA byte string counts",
         )?;
-        let request = Write {
-            header: self.header(),
-            node: node.clone(),
-            value: DataValue::bytes(bytes),
-        };
-        let body = self.exchange(channel::MESSAGE, request.to_bytes())?;
+        let header = self.header();
+        let body = self.exchange(
+            channel::MESSAGE,
+            attribute::write_bytes(&header, node, bytes),
+        )?;
         let mut reader = Self::expect(&body, attribute::WRITE_RESPONSE)?;
         let result = WriteResult::take(&mut reader)?;
         good(&result.header, "writing")?;
@@ -267,7 +262,7 @@ impl Pooled for Client {
     /// token has most of its lifetime left: a channel is not renewed here,
     /// so one near the end of its token is let go and a new one opened.
     fn usable(&mut self) -> bool {
-        let young = Duration::from_millis(u64::from(LIFETIME) / 4 * 3);
+        let young = Duration::from_millis((u64::from(LIFETIME) / 4).saturating_mul(3));
         self.opened.elapsed() < young && alive(&self.writer)
     }
 }

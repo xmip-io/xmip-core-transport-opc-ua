@@ -8,7 +8,7 @@ use transport::error::{Result, protocol_error};
 
 use crate::node::NodeId;
 use crate::service::{RequestHeader, ResponseHeader, body};
-use crate::wire::{DataValue, UaBinary, UaBinaryWrite};
+use crate::wire::{self, DataValue, UaBinary, UaBinaryWrite};
 
 /// `ReadRequest_Encoding_DefaultBinary`.
 pub const READ_REQUEST: u32 = 631;
@@ -32,17 +32,7 @@ pub struct Read {
 impl Read {
     #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut out = body(READ_REQUEST);
-        self.header.put(&mut out);
-        out.f64_le(0.0);
-        out.u32_le(0);
-        out.i32_le(1);
-        self.node.put(&mut out);
-        out.u32_le(VALUE_ATTRIBUTE);
-        out.string(None);
-        out.u16_le(0);
-        out.string(None);
-        out
+        read_request(&self.header, &self.node)
     }
 
     /// # Errors
@@ -65,6 +55,23 @@ impl Read {
     }
 }
 
+/// `ReadRequest` for `node`'s value, written from where the header and the
+/// node are held rather than from copies in a [`Read`].
+#[must_use]
+pub fn read_request(header: &RequestHeader, node: &NodeId) -> Vec<u8> {
+    let mut out = body(READ_REQUEST);
+    header.put(&mut out);
+    out.f64_le(0.0);
+    out.u32_le(0);
+    out.i32_le(1);
+    node.put(&mut out);
+    out.u32_le(VALUE_ATTRIBUTE);
+    out.string(None);
+    out.u16_le(0);
+    out.string(None);
+    out
+}
+
 /// `ReadResponse` with one result.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReadResult {
@@ -75,12 +82,7 @@ pub struct ReadResult {
 impl ReadResult {
     #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut out = body(READ_RESPONSE);
-        self.header.put(&mut out);
-        out.i32_le(1);
-        self.value.put(&mut out);
-        out.i32_le(0);
-        out
+        read_response(&self.header, &self.value)
     }
 
     /// # Errors
@@ -95,6 +97,18 @@ impl ReadResult {
     }
 }
 
+/// `ReadResponse` with the one result `value`, written from where it is
+/// held rather than from a copy in a [`ReadResult`].
+#[must_use]
+pub fn read_response(header: &ResponseHeader, value: &DataValue) -> Vec<u8> {
+    let mut out = body(READ_RESPONSE);
+    header.put(&mut out);
+    out.i32_le(1);
+    value.put(&mut out);
+    out.i32_le(0);
+    out
+}
+
 /// `WriteRequest` of one node's value.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Write {
@@ -106,12 +120,7 @@ pub struct Write {
 impl Write {
     #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut out = body(WRITE_REQUEST);
-        self.header.put(&mut out);
-        out.i32_le(1);
-        self.node.put(&mut out);
-        out.u32_le(VALUE_ATTRIBUTE);
-        out.string(None);
+        let mut out = write_head(&self.header, &self.node);
         self.value.put(&mut out);
         out
     }
@@ -138,6 +147,27 @@ impl Write {
             value,
         })
     }
+}
+
+/// `WriteRequest` of `bytes` as `node`'s value, good, stamped now: what
+/// [`Write::to_bytes`] writes, the bytes put as the caller holds them
+/// rather than copied into a [`DataValue`] first.
+#[must_use]
+pub fn write_bytes(header: &RequestHeader, node: &NodeId, bytes: &[u8]) -> Vec<u8> {
+    let mut out = write_head(header, node);
+    wire::put_value(&mut out, Some(bytes), 0, Some(wire::now()));
+    out
+}
+
+/// A `WriteRequest` up to the value it writes.
+fn write_head(header: &RequestHeader, node: &NodeId) -> Vec<u8> {
+    let mut out = body(WRITE_REQUEST);
+    header.put(&mut out);
+    out.i32_le(1);
+    node.put(&mut out);
+    out.u32_le(VALUE_ATTRIBUTE);
+    out.string(None);
+    out
 }
 
 /// `WriteResponse` with one result.
@@ -174,6 +204,8 @@ impl WriteResult {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use super::*;
     use crate::service::{BAD_TYPE_MISMATCH, GOOD, type_of};
 
@@ -227,6 +259,6 @@ mod tests {
         two.i32_le(2);
         let bytes = two;
         let (_, mut reader) = type_of(&bytes).expect("type");
-        assert!(Read::take(&mut reader).is_err());
+        assert_matches!(Read::take(&mut reader), Err(_));
     }
 }

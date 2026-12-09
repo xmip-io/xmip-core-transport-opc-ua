@@ -58,6 +58,9 @@ impl Limits {
         max_chunks: 0,
     };
 
+    /// What [`Limits::put`] writes: the protocol version and four counts.
+    const SIZE: usize = 20;
+
     fn put(&self, out: &mut Vec<u8>) {
         out.u32_le(PROTOCOL_VERSION);
         out.u32_le(self.receive_buffer);
@@ -82,10 +85,12 @@ impl Limits {
         Ok(limits)
     }
 
-    /// The largest body one chunk to a side with these limits carries.
+    /// The largest body one chunk to a side with these limits carries;
+    /// none where the buffer would not hold a chunk's headers, which
+    /// [`Acknowledge::from_bytes`] and [`Hello::from_bytes`] refuse.
     #[must_use]
-    pub fn chunk_body(&self) -> usize {
-        self.receive_buffer as usize - CHUNK_OVERHEAD
+    pub const fn chunk_body(&self) -> usize {
+        (self.receive_buffer as usize).saturating_sub(CHUNK_OVERHEAD)
     }
 }
 
@@ -99,7 +104,11 @@ pub struct Hello {
 impl Hello {
     #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(
+            Limits::SIZE
+                .saturating_add(4)
+                .saturating_add(self.endpoint_url.len()),
+        );
         self.limits.put(&mut out);
         out.string(Some(&self.endpoint_url));
         out
@@ -125,7 +134,7 @@ pub struct Acknowledge {
 impl Acknowledge {
     #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(Limits::SIZE);
         self.limits.put(&mut out);
         out
     }
@@ -149,7 +158,7 @@ pub struct Fault {
 impl Fault {
     #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(8usize.saturating_add(self.reason.len()));
         out.u32_le(self.code);
         out.string(Some(&self.reason));
         out
@@ -172,13 +181,34 @@ impl Fault {
 /// # Errors
 /// Where the connection broke.
 pub fn write_raw(writer: &mut impl Write, kind: [u8; 3], is_final: u8, body: &[u8]) -> Result<()> {
-    let size = u32::try_from(body.len() + 8)
-        .map_err(|_| protocol_error("a message longer than its size can say"))?;
-    let mut message = Vec::with_capacity(body.len() + 8);
+    write_parts(writer, kind, is_final, &[body])
+}
+
+/// Write one raw message whose body is `parts`, one after the other, with
+/// one copy of each into the message.
+fn write_parts(
+    writer: &mut impl Write,
+    kind: [u8; 3],
+    is_final: u8,
+    parts: &[&[u8]],
+) -> Result<()> {
+    let too_long = || protocol_error("a message longer than its size can say");
+    let Some(length) = parts
+        .iter()
+        .try_fold(8, |length: usize, part| length.checked_add(part.len()))
+    else {
+        return Err(too_long());
+    };
+    let Ok(size) = u32::try_from(length) else {
+        return Err(too_long());
+    };
+    let mut message = Vec::with_capacity(length);
     message.extend_from_slice(&kind);
     message.push(is_final);
     message.u32_le(size);
-    message.extend_from_slice(body);
+    for part in parts {
+        message.extend_from_slice(part);
+    }
     writer
         .write_all(&message)
         .and_then(|()| writer.flush())
@@ -194,14 +224,15 @@ fn read_raw(reader: &mut impl Read, max: usize) -> Result<Option<Raw>> {
     let Some(head) = net::read::header::<8>(reader, "a message header")? else {
         return Ok(None);
     };
-    let size = u32::from_le_bytes([head[4], head[5], head[6], head[7]]) as usize;
-    if size < 8 || size - 8 > max {
+    let [k0, k1, k2, is_final, s0, s1, s2, s3] = head;
+    let size = u32::from_le_bytes([s0, s1, s2, s3]) as usize;
+    let Some(length) = size.checked_sub(8).filter(|&length| length <= max) else {
         return Err(protocol_error(format!("a message of {size} bytes")));
-    }
+    };
     // Held as it arrives, never to the size the header claimed before the
     // bytes came (`net::read::exact`).
-    let body = net::read::exact(reader, size - 8, "a message body")?;
-    Ok(Some(([head[0], head[1], head[2]], head[3], body)))
+    let body = net::read::exact(reader, length, "a message body")?;
+    Ok(Some(([k0, k1, k2], is_final, body)))
 }
 
 /// Read one raw message, which must be there.
@@ -236,26 +267,31 @@ pub fn write_secure(writer: &mut impl Write, message: &Secure, chunk: usize) -> 
     let mut sequence = message.sequence;
     let chunk = chunk.max(1);
     let count = message.body.len().div_ceil(chunk).max(1);
+    // The headers before each chunk's body, written again for every chunk.
+    let mut headers = Vec::new();
     for (index, body) in message
         .body
         .chunks(chunk)
         .chain(std::iter::once(&[][..]).take(usize::from(message.body.is_empty())))
         .enumerate()
     {
-        let mut out = Vec::with_capacity(body.len() + 64);
-        out.u32_le(message.channel_id);
+        headers.clear();
+        headers.u32_le(message.channel_id);
         if message.kind == OPEN {
-            out.string(Some(NONE_POLICY));
-            out.byte_string(None);
-            out.byte_string(None);
+            headers.string(Some(NONE_POLICY));
+            headers.byte_string(None);
+            headers.byte_string(None);
         } else {
-            out.u32_le(message.token_id);
+            headers.u32_le(message.token_id);
         }
-        out.u32_le(sequence);
-        out.u32_le(message.request_id);
-        out.extend_from_slice(body);
-        let is_final = if index + 1 == count { b'F' } else { b'C' };
-        write_raw(writer, message.kind, is_final, &out)?;
+        headers.u32_le(sequence);
+        headers.u32_le(message.request_id);
+        let is_final = if index.checked_add(1) == Some(count) {
+            b'F'
+        } else {
+            b'C'
+        };
+        write_parts(writer, message.kind, is_final, &[&headers, body])?;
         sequence = sequence.wrapping_add(1);
     }
     Ok(sequence)
@@ -323,7 +359,12 @@ pub fn read_secure(reader: &mut impl Read, max: usize) -> Result<Option<Secure>>
                 "a chunk of another message in the middle of this one",
             ));
         }
-        if so_far.body.len() + chunk.remaining().len() > max {
+        if so_far
+            .body
+            .len()
+            .checked_add(chunk.remaining().len())
+            .is_none_or(|length| length > max)
+        {
             return Err(protocol_error(format!(
                 "a message over the {max} bytes read here"
             )));
@@ -345,6 +386,8 @@ pub fn expect_secure(reader: &mut impl Read, max: usize) -> Result<Secure> {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use super::*;
 
     #[test]
@@ -369,7 +412,7 @@ mod tests {
                 ..Limits::DEFAULT
             },
         };
-        assert!(Acknowledge::from_bytes(&small.to_bytes()).is_err());
+        assert_matches!(Acknowledge::from_bytes(&small.to_bytes()), Err(_));
         assert_eq!(Limits::DEFAULT.chunk_body(), 65_535 - 24);
     }
 
@@ -390,9 +433,10 @@ mod tests {
             expect_secure(&mut &wire[..], 1 << 20).expect("read"),
             message
         );
-        assert!(read_secure(&mut &wire[..], 5_000).is_err(), "over max");
-        assert!(
-            read_secure(&mut &wire[..100], 1 << 20).is_err(),
+        assert_matches!(read_secure(&mut &wire[..], 5_000), Err(_), "over max");
+        assert_matches!(
+            read_secure(&mut &wire[..100], 1 << 20),
+            Err(_),
             "cut mid-message"
         );
         let empty = Secure {
@@ -428,12 +472,12 @@ mod tests {
         assert!(error.message.contains("0x00000001: no"), "{error}");
         let mut wire = Vec::new();
         write_raw(&mut wire, MESSAGE, b'A', &[0; 16]).expect("written");
-        assert!(read_secure(&mut &wire[..], 1 << 20).is_err(), "aborted");
+        assert_matches!(read_secure(&mut &wire[..], 1 << 20), Err(_), "aborted");
         let mut wire = Vec::new();
         write_raw(&mut wire, HELLO, b'F', &[]).expect("written");
-        assert!(read_secure(&mut &wire[..], 1 << 20).is_err(), "not secure");
+        assert_matches!(read_secure(&mut &wire[..], 1 << 20), Err(_), "not secure");
         assert_eq!(read_raw(&mut &wire[..0], 64).expect("closed"), None);
-        assert!(expect_raw(&mut &wire[..0], 64).is_err(), "closed");
+        assert_matches!(expect_raw(&mut &wire[..0], 64), Err(_), "closed");
     }
 
     /// A connection that says what it holds, and the most it was asked

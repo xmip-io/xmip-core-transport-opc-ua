@@ -181,6 +181,11 @@ impl SessionCreated {
     /// Where more endpoints are listed than an `Int32` counts, which no
     /// server offers and no memory holds.
     #[must_use]
+    #[expect(
+        clippy::expect_used,
+        reason = "the panic documented above: the endpoints are the session's own, or were read \
+                  under net::MAX_BODY, far fewer than an Int32 counts"
+    )]
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = body(CREATE_SESSION_RESPONSE);
         self.header.put(&mut out);
@@ -258,7 +263,7 @@ impl ActivateSession {
         out.i32_le(0);
         NodeId::numeric(0, ANONYMOUS_IDENTITY_TOKEN).put(&mut out);
         out.byte(1);
-        let mut token = Vec::new();
+        let mut token = Vec::with_capacity(4usize.saturating_add(self.policy_id.len()));
         token.string(Some(&self.policy_id));
         out.byte_string(Some(&token));
         out.string(None);
@@ -322,6 +327,8 @@ pub fn session_closed(header: &ResponseHeader) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use super::*;
     use crate::service::{GOOD, type_of};
 
@@ -378,7 +385,7 @@ mod tests {
             endpoints: Vec::new(),
             ..created
         };
-        assert!(none.anonymous_policy().is_err());
+        assert_matches!(none.anonymous_policy(), Err(_));
     }
 
     #[test]
