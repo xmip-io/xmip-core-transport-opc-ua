@@ -5,6 +5,8 @@
 //! body opens with the node id of what it is; the ids are the numeric
 //! ones of the default binary encoding.
 
+use std::fmt;
+
 use codec::cursor::Cursor;
 use codec::writer::ByteWriter;
 use transport::error::{Result, TransportError, protocol_error};
@@ -71,13 +73,24 @@ pub fn status_error(what: &str, code: u32) -> TransportError {
 }
 
 /// What every request opens with.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct RequestHeader {
     /// The session's authentication token; null before there is one.
     pub token: NodeId,
     pub timestamp: i64,
     pub handle: u32,
     pub timeout_hint: u32,
+}
+
+/// The session's authentication token is a secret, so it is left out.
+impl fmt::Debug for RequestHeader {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RequestHeader")
+            .field("timestamp", &self.timestamp)
+            .field("handle", &self.handle)
+            .field("timeout_hint", &self.timeout_hint)
+            .finish_non_exhaustive()
+    }
 }
 
 impl RequestHeader {

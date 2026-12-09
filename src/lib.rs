@@ -83,14 +83,12 @@ pub use wire::DataValue;
 #[cfg(feature = "default")]
 use xcore::settings::{Read, Settings};
 
-/// The endpoint path and node the loopback pair agrees on.
+/// The endpoint path the loopback pair agrees on; its node is `ns=2;s=Probe`.
 #[cfg(feature = "default")]
 const LOOPBACK_PATH: &str = "/xmip";
-#[cfg(feature = "default")]
-const LOOPBACK_NODE: &str = "ns=2;s=Probe";
 
 #[cfg(feature = "default")]
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct OpcUaTransport {
     /// `opc.tcp://host:port/path`.
     endpoint: String,
@@ -258,7 +256,7 @@ impl OpcUaTransport {
     /// loopback timeout on every read.
     #[must_use]
     pub fn loopback() -> Self {
-        let node = NodeId::parse(LOOPBACK_NODE).unwrap_or(NodeId::numeric(0, 0));
+        let node = NodeId::string(2, "Probe");
         Self::new(format!("opc.tcp://127.0.0.1:0{LOOPBACK_PATH}"), node)
             .timing_out_after(LOOPBACK_TIMEOUT)
     }

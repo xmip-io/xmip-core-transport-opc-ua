@@ -67,11 +67,11 @@ impl<'a> UaBinary<'a> for Cursor<'a> {
     }
 
     fn byte_string(&mut self) -> Result<Option<&'a [u8]>> {
-        let length = self.i32_le()?;
-        if length < 0 {
+        // Minus one, or any length below zero, is none.
+        let Ok(length) = usize::try_from(self.i32_le()?) else {
             return Ok(None);
-        }
-        Ok(Some(self.take(usize::try_from(length).unwrap_or(0))?))
+        };
+        Ok(Some(self.take(length)?))
     }
 
     fn string(&mut self) -> Result<Option<String>> {
@@ -81,11 +81,10 @@ impl<'a> UaBinary<'a> for Cursor<'a> {
     }
 
     fn count(&mut self) -> Result<usize> {
-        let count = self.i32_le()?;
-        if count < 0 {
+        // Minus one, or any count below zero, is an empty array.
+        let Ok(count) = usize::try_from(self.i32_le()?) else {
             return Ok(0);
-        }
-        let count = usize::try_from(count).unwrap_or(0);
+        };
         if count > self.remaining().len() {
             return Err(protocol_error("an array longer than its encoding"));
         }
@@ -165,6 +164,11 @@ pub trait UaBinaryWrite {
     fn bool(&mut self, value: bool) -> &mut Self;
 
     /// A counted byte string, or minus one for none.
+    ///
+    /// # Panics
+    /// Where `bytes` is over the 2 GiB its count holds: what is read off
+    /// the wire is held under [`net::MAX_BODY`], and a value written is
+    /// refused past the count in [`crate::Client::write`].
     fn byte_string(&mut self, bytes: Option<&[u8]>) -> &mut Self;
 
     /// A counted string, or minus one for none.
@@ -185,7 +189,10 @@ impl UaBinaryWrite for Vec<u8> {
     fn byte_string(&mut self, bytes: Option<&[u8]>) -> &mut Self {
         match bytes {
             Some(bytes) => self
-                .i32_le(i32::try_from(bytes.len()).unwrap_or(i32::MAX))
+                .i32_le(
+                    i32::try_from(bytes.len())
+                        .expect("a byte string should be under the 2 GiB its count holds"),
+                )
                 .bytes(bytes),
             None => self.i32_le(-1),
         }
@@ -307,6 +314,7 @@ impl DataValue {
 #[must_use]
 pub fn now() -> i64 {
     let ticks = filetime::from_unix_nanos(SystemClock.unix_timestamp_nanos().max(0));
+    // A ceiling: the latest time a `DateTime` holds, some 29 000 years on.
     i64::try_from(ticks).unwrap_or(i64::MAX)
 }
 

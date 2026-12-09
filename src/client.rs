@@ -3,6 +3,7 @@
 //! activated anonymously, then Reads and Writes of a node's value, and
 //! the session and channel closed behind them.
 
+use std::fmt;
 use std::io::BufReader;
 use std::net::TcpStream;
 use std::time::{Duration, Instant};
@@ -25,6 +26,8 @@ use crate::wire::DataValue;
 const LIFETIME: u32 = 3_600_000;
 /// What a call hints the server it will wait, in milliseconds.
 const TIMEOUT_HINT: u32 = 10_000;
+/// The most bytes a byte string's `Int32` count holds, `i32::MAX`.
+const BYTE_STRING_MOST: usize = 0x7fff_ffff;
 
 /// One activated session on one secure channel, kept between writes while
 /// the server keeps it and its channel token is young.
@@ -155,8 +158,14 @@ impl Client {
     /// Write `bytes` as the value of `node`.
     ///
     /// # Errors
-    /// Where the server refused the write, or the node did not take it.
+    /// Where the value is over the 2 GiB a byte string counts, the server
+    /// refused the write, or the node did not take it.
     pub fn write(&mut self, node: &NodeId, bytes: &[u8]) -> Result<()> {
+        net::ceiling::within(
+            bytes.len(),
+            BYTE_STRING_MOST,
+            "one OPC UA byte string counts",
+        )?;
         let request = Write {
             header: self.header(),
             node: node.clone(),
@@ -237,6 +246,22 @@ impl Client {
     }
 }
 
+/// The session's authentication token is a secret, so it is left out.
+impl fmt::Debug for Client {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Client")
+            .field("writer", &self.writer)
+            .field("opened", &self.opened)
+            .field("chunk", &self.chunk)
+            .field("channel_id", &self.channel_id)
+            .field("token_id", &self.token_id)
+            .field("sequence", &self.sequence)
+            .field("request_id", &self.request_id)
+            .field("handle", &self.handle)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Pooled for Client {
     /// While the server has not closed the connection and the channel's
     /// token has most of its lifetime left: a channel is not renewed here,
@@ -249,9 +274,5 @@ impl Pooled for Client {
 
 /// The header's result, as an error where it is not good.
 fn good(header: &ResponseHeader, what: &str) -> Result<()> {
-    if header.result == GOOD {
-        Ok(())
-    } else {
-        Err(service::status_error(what, header.result))
-    }
+    (header.result == GOOD).ok_or_else(|| service::status_error(what, header.result))
 }

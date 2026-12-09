@@ -5,6 +5,8 @@
 //! takes; `ActivateSession` presents an identity — anonymous here, by the
 //! policy id the endpoint listed — and `CloseSession` ends it.
 
+use std::fmt;
+
 use codec::cursor::Cursor;
 use codec::writer::ByteWriter;
 use transport::error::{Result, protocol_error};
@@ -154,15 +156,30 @@ impl Endpoint {
 }
 
 /// `CreateSessionResponse`: the session, its token, and the endpoints.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct SessionCreated {
     pub header: ResponseHeader,
     pub session_id: NodeId,
+    /// The session's authentication token.
     pub token: NodeId,
     pub endpoints: Vec<Endpoint>,
 }
 
+/// The session's authentication token is a secret, so it is left out.
+impl fmt::Debug for SessionCreated {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SessionCreated")
+            .field("header", &self.header)
+            .field("session_id", &self.session_id)
+            .field("endpoints", &self.endpoints)
+            .finish_non_exhaustive()
+    }
+}
+
 impl SessionCreated {
+    /// # Panics
+    /// Where more endpoints are listed than an `Int32` counts, which no
+    /// server offers and no memory holds.
     #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = body(CREATE_SESSION_RESPONSE);
@@ -172,7 +189,10 @@ impl SessionCreated {
         out.f64_le(60_000.0);
         out.byte_string(None);
         out.byte_string(None);
-        out.i32_le(i32::try_from(self.endpoints.len()).unwrap_or(0));
+        out.i32_le(
+            i32::try_from(self.endpoints.len())
+                .expect("the endpoints should be fewer than an Int32 counts, as a server offers"),
+        );
         for endpoint in &self.endpoints {
             endpoint.put(&mut out);
         }

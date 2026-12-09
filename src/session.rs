@@ -9,6 +9,7 @@
 //! subscriptions and every other service are answered as unsupported.
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::io::BufReader;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -51,6 +52,8 @@ pub enum Event {
     Closed,
 }
 
+/// One client's connection, its channel and its session, served from the
+/// values it holds.
 pub struct Session {
     reader: BufReader<TcpStream>,
     writer: TcpStream,
@@ -66,6 +69,22 @@ pub struct Session {
     token: Option<NodeId>,
     activated: bool,
     values: BTreeMap<NodeId, DataValue>,
+}
+
+/// The session's authentication token is a secret, so it is left out.
+impl fmt::Debug for Session {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Session")
+            .field("peer", &self.peer)
+            .field("endpoint_url", &self.endpoint_url)
+            .field("chunk", &self.chunk)
+            .field("channel_id", &self.channel_id)
+            .field("token_id", &self.token_id)
+            .field("sequence", &self.sequence)
+            .field("activated", &self.activated)
+            .field("values", &self.values)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Channel ids handed out, one a session.
@@ -150,7 +169,14 @@ impl Session {
     pub fn with_values(mut self, values: BTreeMap<NodeId, Vec<u8>>) -> Self {
         self.values = values
             .into_iter()
-            .map(|(node, bytes)| (node, DataValue::bytes(&bytes)))
+            .map(|(node, bytes)| {
+                let value = DataValue {
+                    bytes: Some(bytes),
+                    status: service::GOOD,
+                    source_timestamp: Some(crate::wire::now()),
+                };
+                (node, value)
+            })
             .collect();
         self
     }

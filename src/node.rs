@@ -55,19 +55,18 @@ impl NodeId {
     /// Append this node id in the shortest form that carries it.
     pub fn put(&self, out: &mut Vec<u8>) {
         match self {
-            Self::Numeric { namespace: 0, id } if *id < 256 => {
-                out.byte(0x00);
-                out.byte(u8::try_from(*id).unwrap_or(u8::MAX));
-            }
-            Self::Numeric { namespace, id } if *namespace < 256 && *id < 65_536 => {
-                out.byte(0x01);
-                out.byte(u8::try_from(*namespace).unwrap_or(u8::MAX));
-                out.u16_le(u16::try_from(*id).unwrap_or(u16::MAX));
-            }
             Self::Numeric { namespace, id } => {
-                out.byte(0x02);
-                out.u16_le(*namespace);
-                out.u32_le(*id);
+                if *namespace == 0
+                    && let Ok(id) = u8::try_from(*id)
+                {
+                    out.byte(0x00).byte(id);
+                } else if let Ok(namespace) = u8::try_from(*namespace)
+                    && let Ok(id) = u16::try_from(*id)
+                {
+                    out.byte(0x01).byte(namespace).u16_le(id);
+                } else {
+                    out.byte(0x02).u16_le(*namespace).u32_le(*id);
+                }
             }
             Self::String { namespace, id } => {
                 out.byte(0x03);
