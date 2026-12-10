@@ -5,6 +5,8 @@
 //! takes; `ActivateSession` presents an identity — anonymous here, by the
 //! policy id the endpoint listed — and `CloseSession` ends it.
 
+use std::fmt;
+
 use codec::cursor::Cursor;
 use codec::writer::ByteWriter;
 use transport::error::{Result, protocol_error};
@@ -154,16 +156,36 @@ impl Endpoint {
 }
 
 /// `CreateSessionResponse`: the session, its token, and the endpoints.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct SessionCreated {
     pub header: ResponseHeader,
     pub session_id: NodeId,
+    /// The session's authentication token.
     pub token: NodeId,
     pub endpoints: Vec<Endpoint>,
 }
 
+/// The session's authentication token is a secret, so it is left out.
+impl fmt::Debug for SessionCreated {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SessionCreated")
+            .field("header", &self.header)
+            .field("session_id", &self.session_id)
+            .field("endpoints", &self.endpoints)
+            .finish_non_exhaustive()
+    }
+}
+
 impl SessionCreated {
+    /// # Panics
+    /// Where more endpoints are listed than an `Int32` counts, which no
+    /// server offers and no memory holds.
     #[must_use]
+    #[expect(
+        clippy::expect_used,
+        reason = "the panic documented above: the endpoints are the session's own, or were read \
+                  under net::MAX_BODY, far fewer than an Int32 counts"
+    )]
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = body(CREATE_SESSION_RESPONSE);
         self.header.put(&mut out);
@@ -172,7 +194,10 @@ impl SessionCreated {
         out.f64_le(60_000.0);
         out.byte_string(None);
         out.byte_string(None);
-        out.i32_le(i32::try_from(self.endpoints.len()).unwrap_or(0));
+        out.i32_le(
+            i32::try_from(self.endpoints.len())
+                .expect("the endpoints should be fewer than an Int32 counts, as a server offers"),
+        );
         for endpoint in &self.endpoints {
             endpoint.put(&mut out);
         }
@@ -238,7 +263,7 @@ impl ActivateSession {
         out.i32_le(0);
         NodeId::numeric(0, ANONYMOUS_IDENTITY_TOKEN).put(&mut out);
         out.byte(1);
-        let mut token = Vec::new();
+        let mut token = Vec::with_capacity(4usize.saturating_add(self.policy_id.len()));
         token.string(Some(&self.policy_id));
         out.byte_string(Some(&token));
         out.string(None);
@@ -302,6 +327,8 @@ pub fn session_closed(header: &ResponseHeader) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use super::*;
     use crate::service::{GOOD, type_of};
 
@@ -358,7 +385,7 @@ mod tests {
             endpoints: Vec::new(),
             ..created
         };
-        assert!(none.anonymous_policy().is_err());
+        assert_matches!(none.anonymous_policy(), Err(_));
     }
 
     #[test]

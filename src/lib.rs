@@ -1,4 +1,13 @@
 #![forbid(unsafe_code)]
+#![cfg_attr(
+    not(test),
+    warn(
+        clippy::arithmetic_side_effects,
+        clippy::indexing_slicing,
+        reason = "reads OPC UA a Party sent: a length or offset that does not fit is refused, \
+                  never a panic; the tests index bytes they wrote themselves"
+    )
+)]
 
 //! Streams that arrive as the value of an OPC UA node. One value is one
 //! Stream, the node it was read from kept beside it.
@@ -83,14 +92,12 @@ pub use wire::DataValue;
 #[cfg(feature = "default")]
 use xcore::settings::{Read, Settings};
 
-/// The endpoint path and node the loopback pair agrees on.
+/// The endpoint path the loopback pair agrees on; its node is `ns=2;s=Probe`.
 #[cfg(feature = "default")]
 const LOOPBACK_PATH: &str = "/xmip";
-#[cfg(feature = "default")]
-const LOOPBACK_NODE: &str = "ns=2;s=Probe";
 
 #[cfg(feature = "default")]
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct OpcUaTransport {
     /// `opc.tcp://host:port/path`.
     endpoint: String,
@@ -146,16 +153,16 @@ impl OpcUaTransport {
     /// Where a target names the endpoint and node itself —
     /// `opc.tcp://host:port/path#node` — or is a node id alone on this
     /// transport's endpoint.
-    fn resolve(&self, target: &str) -> Result<(String, NodeId)> {
+    fn resolve<'a>(&'a self, target: &'a str) -> Result<(&'a str, NodeId)> {
         if let Some(named) = Target::under(Self::SCHEMES, target) {
             let node = named.fragment().ok_or_else(|| {
                 protocol_error(format!(
                     "{target:?} names no node: opc.tcp://host/path#node"
                 ))
             })?;
-            return Ok((named.absolute().to_string(), NodeId::parse(node)?));
+            return Ok((named.absolute(), NodeId::parse(node)?));
         }
-        Ok((self.endpoint.clone(), NodeId::parse(target)?))
+        Ok((&self.endpoint, NodeId::parse(target)?))
     }
 }
 
@@ -219,10 +226,10 @@ impl Transport for OpcUaTransport {
     fn send_from(&self, target: &str, outgoing: transport::Outgoing<'_>) -> Result<()> {
         let bytes: &[u8] = &outgoing.gather()?;
         let (endpoint, node) = self.resolve(target)?;
-        let (authority, _) = split(&endpoint)?;
+        let (authority, _) = split(endpoint)?;
         self.sessions.exchange(
-            &endpoint,
-            || Client::connect(authority, &endpoint, self.timeout),
+            endpoint,
+            || Client::connect(authority, endpoint, self.timeout),
             |client| client.write(&node, bytes),
         )
     }
@@ -258,7 +265,7 @@ impl OpcUaTransport {
     /// loopback timeout on every read.
     #[must_use]
     pub fn loopback() -> Self {
-        let node = NodeId::parse(LOOPBACK_NODE).unwrap_or(NodeId::numeric(0, 0));
+        let node = NodeId::string(2, "Probe");
         Self::new(format!("opc.tcp://127.0.0.1:0{LOOPBACK_PATH}"), node)
             .timing_out_after(LOOPBACK_TIMEOUT)
     }
@@ -299,6 +306,7 @@ impl Loopback for OpcUaTransport {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::assert_matches;
     use std::collections::BTreeMap;
     use transport::payload::edge_payloads;
 
@@ -312,7 +320,10 @@ mod tests {
         assert_eq!(built.endpoint, endpoint);
         assert_eq!(built.node.to_string(), "ns=2;s=Orders");
         assert_eq!(built.timeout, Some(secs(2)));
-        assert!(OpcUaTransport::open(endpoint, Applies::Send, &given[1..]).is_ok());
+        assert_matches!(
+            OpcUaTransport::open(endpoint, Applies::Send, &given[1..]),
+            Ok(_)
+        );
         let Err(refused) = OpcUaTransport::open(endpoint, Applies::Receive, &given[1..]) else {
             panic!("node is required");
         };
@@ -344,9 +355,9 @@ mod tests {
     #[test]
     fn the_loopback_returns_the_edge_payloads_whole() {
         let pair = OpcUaTransport::loopback();
-        assert!(pair.ceiling().is_none());
+        assert_matches!(pair.ceiling(), None);
         for (name, payload) in edge_payloads() {
-            assert!(pair.refuses(&payload).is_none(), "{name}");
+            assert_matches!(pair.refuses(&payload), None, "{name}");
             let arrived = pair.round(&payload).expect(name);
             assert_eq!(arrived.bytes, payload, "{name}");
         }
@@ -481,19 +492,13 @@ mod tests {
     fn a_bad_target_another_policy_and_a_call_before_the_session_are_refused() {
         let far_end =
             OpcUaTransport::new("opc.tcp://127.0.0.1:0/plant", node()).timing_out_after(secs(2));
-        assert!(far_end.resolve("Orders").is_err());
-        assert!(
-            far_end.resolve("opc.tcp://h:4840/plant").is_err(),
-            "no node"
-        );
+        assert_matches!(far_end.resolve("Orders"), Err(_));
+        assert_matches!(far_end.resolve("opc.tcp://h:4840/plant"), Err(_), "no node");
         assert_eq!(
             far_end.resolve("i=2253").expect("bare"),
-            (
-                "opc.tcp://127.0.0.1:0/plant".to_string(),
-                NodeId::numeric(0, 2253)
-            )
+            ("opc.tcp://127.0.0.1:0/plant", NodeId::numeric(0, 2253))
         );
-        assert!(OpcUaTransport::new("http://h/", node()).bind().is_err());
+        assert_matches!(OpcUaTransport::new("http://h/", node()).bind(), Err(_));
         let (listener, address) = far_end.bind().expect("binding");
         let caller = std::thread::spawn(move || {
             let stream = socket::connect_tcp(&address, Some(secs(2))).expect("connect");

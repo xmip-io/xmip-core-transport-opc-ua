@@ -5,6 +5,8 @@
 //! body opens with the node id of what it is; the ids are the numeric
 //! ones of the default binary encoding.
 
+use std::fmt;
+
 use codec::cursor::Cursor;
 use codec::writer::ByteWriter;
 use transport::error::{Result, TransportError, protocol_error};
@@ -43,6 +45,10 @@ pub const BAD_ENDPOINT_URL_INVALID: u32 = 0x8083_0000;
 const BAD_MESSAGE_TOO_LARGE: u32 = 0x8080_0000;
 /// `Bad_ServerNotConnected`, a transient the client may retry.
 const BAD_SERVER_NOT_CONNECTED: u32 = 0x8095_0000;
+/// `Bad_ResourceUnavailable`, a transient the client may retry.
+const BAD_RESOURCE_UNAVAILABLE: u32 = 0x8004_0000;
+/// `Bad_CommunicationError`, a transient the client may retry.
+const BAD_COMMUNICATION_ERROR: u32 = 0x8005_0000;
 
 /// The failure a status code names, for a message: retryable where the
 /// server said it is busy or not yet up.
@@ -63,7 +69,10 @@ pub fn status_error(what: &str, code: u32) -> TransportError {
         _ => "an uncertain status",
     };
     let message = format!("{what}: status {code:#010x}, {name}");
-    if matches!(code, BAD_SERVER_NOT_CONNECTED | 0x8004_0000 | 0x8005_0000) {
+    if matches!(
+        code,
+        BAD_SERVER_NOT_CONNECTED | BAD_RESOURCE_UNAVAILABLE | BAD_COMMUNICATION_ERROR
+    ) {
         TransportError::retryable(message)
     } else {
         TransportError::permanent(message)
@@ -71,13 +80,24 @@ pub fn status_error(what: &str, code: u32) -> TransportError {
 }
 
 /// What every request opens with.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct RequestHeader {
     /// The session's authentication token; null before there is one.
     pub token: NodeId,
     pub timestamp: i64,
     pub handle: u32,
     pub timeout_hint: u32,
+}
+
+/// The session's authentication token is a secret, so it is left out.
+impl fmt::Debug for RequestHeader {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RequestHeader")
+            .field("timestamp", &self.timestamp)
+            .field("handle", &self.handle)
+            .field("timeout_hint", &self.timeout_hint)
+            .finish_non_exhaustive()
+    }
 }
 
 impl RequestHeader {
@@ -298,6 +318,8 @@ pub fn fault(header: &ResponseHeader) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use super::*;
 
     fn request() -> RequestHeader {
@@ -342,7 +364,7 @@ mod tests {
         );
         let mut string_typed = Vec::new();
         NodeId::string(2, "x").put(&mut string_typed);
-        assert!(type_of(&string_typed).is_err());
+        assert_matches!(type_of(&string_typed), Err(_));
     }
 
     #[test]

@@ -9,6 +9,7 @@
 //! subscriptions and every other service are answered as unsupported.
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::io::BufReader;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -20,7 +21,7 @@ use transport::Taken;
 use transport::error::{Result, protocol_error};
 use transport::socket;
 
-use crate::attribute::{self, Read, ReadResult, Write, WriteResult};
+use crate::attribute::{self, Read, Write, WriteResult};
 use crate::channel::{self, Acknowledge, Fault, Hello, Limits, NONE_POLICY, Secure};
 use crate::endpoint::{self, ActivateSession, CreateSession, Endpoint, SessionCreated};
 use crate::node::NodeId;
@@ -51,6 +52,8 @@ pub enum Event {
     Closed,
 }
 
+/// One client's connection, its channel and its session, served from the
+/// values it holds.
 pub struct Session {
     reader: BufReader<TcpStream>,
     writer: TcpStream,
@@ -66,6 +69,22 @@ pub struct Session {
     token: Option<NodeId>,
     activated: bool,
     values: BTreeMap<NodeId, DataValue>,
+}
+
+/// The session's authentication token is a secret, so it is left out.
+impl fmt::Debug for Session {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Session")
+            .field("peer", &self.peer)
+            .field("endpoint_url", &self.endpoint_url)
+            .field("chunk", &self.chunk)
+            .field("channel_id", &self.channel_id)
+            .field("token_id", &self.token_id)
+            .field("sequence", &self.sequence)
+            .field("activated", &self.activated)
+            .field("values", &self.values)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Channel ids handed out, one a session.
@@ -150,7 +169,14 @@ impl Session {
     pub fn with_values(mut self, values: BTreeMap<NodeId, Vec<u8>>) -> Self {
         self.values = values
             .into_iter()
-            .map(|(node, bytes)| (node, DataValue::bytes(&bytes)))
+            .map(|(node, bytes)| {
+                let value = DataValue {
+                    bytes: Some(bytes),
+                    status: service::GOOD,
+                    source_timestamp: Some(crate::wire::now()),
+                };
+                (node, value)
+            })
             .collect();
         self
     }
@@ -264,21 +290,22 @@ impl Session {
         )))
     }
 
-    fn read(&mut self, reader: &mut Cursor<'_>) -> Served {
+    fn read(&self, reader: &mut Cursor<'_>) -> Served {
         let read = Read::take(reader)?;
         if let Err(code) = self.check(&read.header) {
             return Ok(Err(code));
         }
-        let value = self.values.get(&read.node).cloned().unwrap_or(DataValue {
+        let header = ResponseHeader::new(read.header.handle, service::GOOD);
+        let unknown = DataValue {
             bytes: None,
             status: service::BAD_NODE_ID_UNKNOWN,
             source_timestamp: None,
-        });
-        let result = ReadResult {
-            header: ResponseHeader::new(read.header.handle, service::GOOD),
-            value,
         };
-        Ok(Ok((result.to_bytes(), Event::Read(read.node))))
+        let value = self.values.get(&read.node).unwrap_or(&unknown);
+        Ok(Ok((
+            attribute::read_response(&header, value),
+            Event::Read(read.node),
+        )))
     }
 
     fn write(&mut self, reader: &mut Cursor<'_>) -> Served {

@@ -67,11 +67,11 @@ impl<'a> UaBinary<'a> for Cursor<'a> {
     }
 
     fn byte_string(&mut self) -> Result<Option<&'a [u8]>> {
-        let length = self.i32_le()?;
-        if length < 0 {
+        // Minus one, or any length below zero, is none.
+        let Ok(length) = usize::try_from(self.i32_le()?) else {
             return Ok(None);
-        }
-        Ok(Some(self.take(usize::try_from(length).unwrap_or(0))?))
+        };
+        Ok(Some(self.take(length)?))
     }
 
     fn string(&mut self) -> Result<Option<String>> {
@@ -81,11 +81,10 @@ impl<'a> UaBinary<'a> for Cursor<'a> {
     }
 
     fn count(&mut self) -> Result<usize> {
-        let count = self.i32_le()?;
-        if count < 0 {
+        // Minus one, or any count below zero, is an empty array.
+        let Ok(count) = usize::try_from(self.i32_le()?) else {
             return Ok(0);
-        }
-        let count = usize::try_from(count).unwrap_or(0);
+        };
         if count > self.remaining().len() {
             return Err(protocol_error("an array longer than its encoding"));
         }
@@ -154,7 +153,8 @@ impl<'a> UaBinary<'a> for Cursor<'a> {
             if mask & 0x40 == 0 {
                 return Ok(());
             }
-            depth += 1;
+            // Exact: `within` refused any depth past the estate's.
+            depth = depth.saturating_add(1);
         }
     }
 }
@@ -165,6 +165,11 @@ pub trait UaBinaryWrite {
     fn bool(&mut self, value: bool) -> &mut Self;
 
     /// A counted byte string, or minus one for none.
+    ///
+    /// # Panics
+    /// Where `bytes` is over the 2 GiB its count holds: what is read off
+    /// the wire is held under [`net::MAX_BODY`], and a value written is
+    /// refused past the count in [`crate::Client::write`].
     fn byte_string(&mut self, bytes: Option<&[u8]>) -> &mut Self;
 
     /// A counted string, or minus one for none.
@@ -182,10 +187,19 @@ impl UaBinaryWrite for Vec<u8> {
         self.byte(u8::from(value))
     }
 
+    #[expect(
+        clippy::expect_used,
+        reason = "the panic the trait documents: what is read off the wire is held under \
+                  net::MAX_BODY and a value written is refused past the count in Client::write, \
+                  so no byte string here reaches 2 GiB"
+    )]
     fn byte_string(&mut self, bytes: Option<&[u8]>) -> &mut Self {
         match bytes {
             Some(bytes) => self
-                .i32_le(i32::try_from(bytes.len()).unwrap_or(i32::MAX))
+                .i32_le(
+                    i32::try_from(bytes.len())
+                        .expect("a byte string should be under the 2 GiB its count holds"),
+                )
                 .bytes(bytes),
             None => self.i32_le(-1),
         }
@@ -220,9 +234,11 @@ pub struct DataValue {
 }
 
 impl DataValue {
-    /// `bytes` as a byte string, good, stamped now.
+    /// `bytes` as a byte string, good, stamped now: what the tests build;
+    /// a write puts the caller's bytes as they are ([`put_value`]).
+    #[cfg(test)]
     #[must_use]
-    pub fn bytes(bytes: &[u8]) -> Self {
+    pub(crate) fn bytes(bytes: &[u8]) -> Self {
         Self {
             bytes: Some(bytes.to_vec()),
             status: 0,
@@ -233,26 +249,12 @@ impl DataValue {
     /// Append this value: the variant, the status where not good, the
     /// source timestamp where there is one.
     pub fn put(&self, out: &mut Vec<u8>) {
-        let mut mask = 0u8;
-        if self.bytes.is_some() {
-            mask |= 0x01;
-        }
-        if self.status != 0 {
-            mask |= 0x02;
-        }
-        if self.source_timestamp.is_some() {
-            mask |= 0x04;
-        }
-        out.byte(mask);
-        if let Some(bytes) = &self.bytes {
-            out.byte(BYTE_STRING).byte_string(Some(bytes));
-        }
-        if self.status != 0 {
-            out.u32_le(self.status);
-        }
-        if let Some(stamp) = self.source_timestamp {
-            out.i64_le(stamp);
-        }
+        put_value(
+            out,
+            self.bytes.as_deref(),
+            self.status,
+            self.source_timestamp,
+        );
     }
 
     /// The data value at the cursor.
@@ -302,16 +304,49 @@ impl DataValue {
     }
 }
 
+/// Append a value from its parts, the bytes lent: the variant, the status
+/// where not good, the source timestamp where there is one.
+pub fn put_value(
+    out: &mut Vec<u8>,
+    bytes: Option<&[u8]>,
+    status: u32,
+    source_timestamp: Option<i64>,
+) {
+    let mut mask = 0u8;
+    if bytes.is_some() {
+        mask |= 0x01;
+    }
+    if status != 0 {
+        mask |= 0x02;
+    }
+    if source_timestamp.is_some() {
+        mask |= 0x04;
+    }
+    out.byte(mask);
+    if let Some(bytes) = bytes {
+        out.byte(BYTE_STRING).byte_string(Some(bytes));
+    }
+    if status != 0 {
+        out.u32_le(status);
+    }
+    if let Some(stamp) = source_timestamp {
+        out.i64_le(stamp);
+    }
+}
+
 /// Now, as an OPC UA `DateTime`: hundred-nanosecond ticks since 1601, a
 /// `FILETIME` (`codec::filetime`).
 #[must_use]
 pub fn now() -> i64 {
     let ticks = filetime::from_unix_nanos(SystemClock.unix_timestamp_nanos().max(0));
+    // A ceiling: the latest time a `DateTime` holds, some 29 000 years on.
     i64::try_from(ticks).unwrap_or(i64::MAX)
 }
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use super::*;
 
     #[test]
@@ -343,9 +378,9 @@ mod tests {
         reader.skip_localized_text().expect("text");
         reader.skip_diagnostic_info().expect("diagnostic");
         assert_eq!(reader.remaining(), b"");
-        assert!(reader.byte().is_err(), "cut short");
+        assert_matches!(reader.byte(), Err(_), "cut short");
         assert_eq!(Cursor::new(&[0xff; 4]).count().expect("minus one"), 0);
-        assert!(Cursor::new(&[9, 0, 0, 0]).count().is_err(), "absurd");
+        assert_matches!(Cursor::new(&[9, 0, 0, 0]).count(), Err(_), "absurd");
         let error = Cursor::new(&[9, 0, 0, 0, 1])
             .byte_string()
             .expect_err("cut short");

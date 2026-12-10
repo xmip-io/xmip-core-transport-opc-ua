@@ -35,6 +35,11 @@ impl NodeId {
     ///
     /// # Errors
     /// Where the text is not one of those.
+    #[expect(
+        clippy::map_err_ignore,
+        reason = "a ParseIntError says only that the digits are no number that fits; this error \
+                  names the whole node id"
+    )]
     pub fn parse(text: &str) -> Result<Self> {
         let wrong = || protocol_error(format!("{text:?} is not ns=<n>;s=<name> or ns=<n>;i=<n>"));
         let (namespace, rest) = match text.strip_prefix("ns=") {
@@ -55,19 +60,18 @@ impl NodeId {
     /// Append this node id in the shortest form that carries it.
     pub fn put(&self, out: &mut Vec<u8>) {
         match self {
-            Self::Numeric { namespace: 0, id } if *id < 256 => {
-                out.byte(0x00);
-                out.byte(u8::try_from(*id).unwrap_or(u8::MAX));
-            }
-            Self::Numeric { namespace, id } if *namespace < 256 && *id < 65_536 => {
-                out.byte(0x01);
-                out.byte(u8::try_from(*namespace).unwrap_or(u8::MAX));
-                out.u16_le(u16::try_from(*id).unwrap_or(u16::MAX));
-            }
             Self::Numeric { namespace, id } => {
-                out.byte(0x02);
-                out.u16_le(*namespace);
-                out.u32_le(*id);
+                if *namespace == 0
+                    && let Ok(id) = u8::try_from(*id)
+                {
+                    out.byte(0x00).byte(id);
+                } else if let Ok(namespace) = u8::try_from(*namespace)
+                    && let Ok(id) = u16::try_from(*id)
+                {
+                    out.byte(0x01).byte(namespace).u16_le(id);
+                } else {
+                    out.byte(0x02).u16_le(*namespace).u32_le(*id);
+                }
             }
             Self::String { namespace, id } => {
                 out.byte(0x03);
@@ -90,6 +94,8 @@ impl fmt::Display for NodeId {
 
 #[cfg(test)]
 mod tests {
+    use std::assert_matches;
+
     use super::*;
     use crate::wire::UaBinary;
     use codec::cursor::Cursor;
@@ -109,15 +115,15 @@ mod tests {
             assert_eq!(Cursor::new(&out).node_id().expect("read"), node);
             assert_eq!(node.to_string(), text);
         }
-        assert!(NodeId::parse("ns=x;i=1").is_err());
-        assert!(NodeId::parse("Orders").is_err());
-        assert!(NodeId::parse("ns=1").is_err());
+        assert_matches!(NodeId::parse("ns=x;i=1"), Err(_));
+        assert_matches!(NodeId::parse("Orders"), Err(_));
+        assert_matches!(NodeId::parse("ns=1"), Err(_));
         let mut guid = vec![0x04, 0, 0];
         guid.extend_from_slice(&[9; 16]);
         assert_eq!(
             Cursor::new(&guid).node_id().expect("guid"),
             NodeId::numeric(0, 0)
         );
-        assert!(Cursor::new(&[0x09]).node_id().is_err());
+        assert_matches!(Cursor::new(&[0x09]).node_id(), Err(_));
     }
 }

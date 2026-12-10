@@ -17,6 +17,7 @@ use std::time::Duration;
 
 use transport::Configured;
 use transport::Transport;
+use transport::loopback::ends;
 use xcore::latency::Rounds;
 use xmip_core_transport_opc_ua::{NodeId, OpcUaTransport};
 
@@ -32,20 +33,16 @@ fn node() -> NodeId {
     NodeId::string(2, "Orders")
 }
 
-/// The far end and the near end that opens a session on it.
-fn ends() -> (OpcUaTransport, std::net::TcpListener, OpcUaTransport) {
-    let far_end =
-        OpcUaTransport::new("opc.tcp://127.0.0.1:0/plant", node()).timing_out_after(secs(5));
-    let (listener, address) = far_end.bind().expect("binding");
-    let near =
-        OpcUaTransport::new(format!("opc.tcp://{address}/plant"), node()).timing_out_after(secs(5));
-    (far_end, listener, near)
+/// An end at `server`'s `plant` endpoint: the far end and the near end
+/// that opens a session on it alike ([`ends`]).
+fn end(server: &str) -> OpcUaTransport {
+    OpcUaTransport::new(format!("opc.tcp://{server}/plant"), node()).timing_out_after(secs(5))
 }
 
 #[test]
 fn a_thousand_writes_take_a_millisecond_each_at_most() {
     const SENDS: usize = 1000;
-    let (far_end, listener, near) = ends();
+    let (far_end, listener, near) = ends(end, OpcUaTransport::bind).expect("binding");
     let sender = std::thread::spawn(move || {
         let mut rounds = Rounds::crossing(WAKES);
         for n in 0..SENDS {
@@ -65,7 +62,7 @@ fn a_thousand_writes_take_a_millisecond_each_at_most() {
 #[test]
 fn a_thousand_receives_take_a_millisecond_each_at_most() {
     const RECEIVES: usize = 1000;
-    let (far_end, listener, near) = ends();
+    let (far_end, listener, near) = ends(end, OpcUaTransport::bind).expect("binding");
     let receiver = std::thread::spawn(move || {
         let mut rounds = Rounds::crossing(WAKES);
         for _ in 0..RECEIVES {
