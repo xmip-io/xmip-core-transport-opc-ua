@@ -35,6 +35,14 @@ pub const BAD_SESSION_ID_INVALID: u32 = 0x8025_0000;
 pub const BAD_SESSION_NOT_ACTIVATED: u32 = 0x8027_0000;
 /// `Bad_IdentityTokenRejected`.
 pub const BAD_IDENTITY_TOKEN_REJECTED: u32 = 0x8021_0000;
+/// `Bad_UserAccessDenied`.
+const BAD_USER_ACCESS_DENIED: u32 = 0x801F_0000;
+/// `Bad_NodeIdInvalid`.
+const BAD_NODE_ID_INVALID: u32 = 0x8033_0000;
+/// `Bad_AttributeIdInvalid`.
+const BAD_ATTRIBUTE_ID_INVALID: u32 = 0x8035_0000;
+/// `Bad_NotReadable`.
+const BAD_NOT_READABLE: u32 = 0x803A_0000;
 /// `Bad_NodeIdUnknown`.
 pub const BAD_NODE_ID_UNKNOWN: u32 = 0x8034_0000;
 /// `Bad_TypeMismatch`.
@@ -49,6 +57,28 @@ const BAD_SERVER_NOT_CONNECTED: u32 = 0x8095_0000;
 const BAD_RESOURCE_UNAVAILABLE: u32 = 0x8004_0000;
 /// `Bad_CommunicationError`, a transient the client may retry.
 const BAD_COMMUNICATION_ERROR: u32 = 0x8005_0000;
+
+/// The failure a value read of `node` with `status` is, a status but
+/// [`GOOD`]: permanent where it says the node is not there or may not be
+/// read, retryable otherwise — Uncertain, or a Bad its device clears, is what
+/// a server says while a sensor recovers.
+#[must_use]
+pub fn unread(node: &NodeId, status: u32) -> TransportError {
+    let refusal = status_error(&format!("reading the node {node}"), status);
+    // The low sixteen bits qualify the code; they do not change it.
+    let configured = matches!(
+        status & 0xFFFF_0000,
+        BAD_USER_ACCESS_DENIED
+            | BAD_NODE_ID_INVALID
+            | BAD_NODE_ID_UNKNOWN
+            | BAD_ATTRIBUTE_ID_INVALID
+            | BAD_NOT_READABLE
+    );
+    TransportError {
+        retryable: !configured,
+        ..refusal
+    }
+}
 
 /// The failure a status code names, for a message: retryable where the
 /// server said it is busy or not yet up.
@@ -365,6 +395,25 @@ mod tests {
         let mut string_typed = Vec::new();
         NodeId::string(2, "x").put(&mut string_typed);
         assert_matches!(type_of(&string_typed), Err(_));
+    }
+
+    #[test]
+    fn a_value_a_sensor_recovers_from_is_read_again_and_a_node_not_there_is_not() {
+        let node = NodeId::string(2, "Level");
+        // Uncertain_LastUsableValue, Bad_SensorFailure, Bad_NoCommunication
+        // with an info bit.
+        for passing in [0x4090_0000, 0x808C_0000, 0x8031_0400] {
+            let error = unread(&node, passing);
+            assert!(error.retryable, "{error}");
+            assert!(error.message.contains("s=Level"), "{error}");
+        }
+        for lasting in [
+            BAD_NODE_ID_UNKNOWN,
+            BAD_NOT_READABLE,
+            BAD_USER_ACCESS_DENIED,
+        ] {
+            assert!(!unread(&node, lasting).retryable, "{lasting:#x}");
+        }
     }
 
     #[test]

@@ -194,7 +194,8 @@ impl Transport for OpcUaTransport {
 
     /// The node's value, one Stream, whole, read on the session kept for
     /// the endpoint: activated on the first receive. None where the value
-    /// is null. The verdict has nothing to tell the server, whichever it is:
+    /// is null; asked for again where its status says it may recover
+    /// ([`service::unread`]), a value not Good never handed over. The verdict has nothing to tell the server, whichever it is:
     /// a `Read` consumes nothing, so a cycle that did not complete loses
     /// nothing — the next read finds the value again.
     fn receive_up_to(&self, _most: usize) -> Result<Vec<Arrived>> {
@@ -204,7 +205,7 @@ impl Transport for OpcUaTransport {
             |client| client.read(&self.node),
         )?;
         if value.status != service::GOOD {
-            return Err(service::status_error("reading the node", value.status));
+            return Err(service::unread(&self.node, value.status));
         }
         let Some(bytes) = value.bytes else {
             return Ok(Vec::new());
@@ -219,6 +220,10 @@ impl Transport for OpcUaTransport {
 
     fn sending(&self) -> transport::Sending {
         transport::Sending::Gathered("one OPC UA Write carries the whole value")
+    }
+
+    fn taking(&self) -> transport::Taking {
+        transport::Taking::Whole("one OPC UA Read answers the whole value")
     }
 
     /// Write the node's value on the session kept for the endpoint,
